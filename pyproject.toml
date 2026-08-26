@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sandbox_escape_finder"
+version = "0.1.0"
+description = "Static + dynamic finder for Python execution-sandbox escapes (defensive security research)."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "Divya Soni" }]
+keywords = ["security", "sandbox", "RestrictedPython", "static-analysis", "fuzzing"]
+dependencies = [
+    "RestrictedPython>=6.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+
+[project.scripts]
+sandbox-escape-finder = "sandbox_escape_finder.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

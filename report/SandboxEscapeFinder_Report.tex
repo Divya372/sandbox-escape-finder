@@ -1,0 +1,401 @@
+\documentclass[11pt,a4paper]{article}
+
+% ---------- packages ----------
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[margin=1in]{geometry}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{longtable}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{shapes.geometric, arrows.meta, positioning, calc}
+\usepackage{fancyhdr}
+\usepackage[hidelinks]{hyperref}
+
+% ---------- colours ----------
+\definecolor{codebg}{RGB}{245,245,245}
+\definecolor{keyword}{RGB}{0,0,180}
+\definecolor{string}{RGB}{163,21,21}
+\definecolor{comment}{RGB}{0,128,0}
+\definecolor{accent}{RGB}{20,80,160}
+
+% ---------- listings ----------
+\lstdefinestyle{py}{
+  language=Python,
+  backgroundcolor=\color{codebg},
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{keyword}\bfseries,
+  stringstyle=\color{string},
+  commentstyle=\color{comment}\itshape,
+  showstringspaces=false,
+  breaklines=true,
+  frame=single,
+  rulecolor=\color{gray!40},
+  columns=fullflexible,
+  numbers=none,
+}
+\lstset{style=py}
+
+% ---------- header/footer ----------
+\pagestyle{fancy}
+\fancyhf{}
+\lhead{\small SandboxEscapeFinder}
+\rhead{\small Task 6 Submission}
+\cfoot{\thepage}
+\renewcommand{\headrulewidth}{0.3pt}
+
+% ---------- tikz styles ----------
+\tikzset{
+  io/.style   = {trapezium, trapezium left angle=70, trapezium right angle=110,
+                 draw=accent, fill=accent!8, text width=3.2cm, align=center,
+                 minimum height=0.9cm, font=\small},
+  proc/.style = {rectangle, rounded corners, draw=accent, fill=accent!5,
+                 text width=4.4cm, align=center, minimum height=0.9cm, font=\small},
+  dec/.style  = {diamond, aspect=2, draw=accent, fill=accent!8,
+                 text width=2.6cm, align=center, font=\footnotesize, inner sep=1pt},
+  arrow/.style= {-{Stealth[length=2.5mm]}, thick, draw=gray!70},
+}
+
+\title{\textbf{SandboxEscapeFinder}\\[2pt]
+\large Static \& Dynamic Detection of Python Sandbox Escapes\\[6pt]
+\normalsize Task 6 --- Programming Task Submission}
+\author{Divya Soni}
+\date{\today}
+
+\begin{document}
+\maketitle
+\thispagestyle{fancy}
+
+\begin{abstract}
+\noindent
+Systems that execute untrusted or LLM-generated Python code rely on
+\emph{sandboxes} to prevent that code from reaching the host. This report presents
+\textbf{SandboxEscapeFinder}, a defensive-security tool that evaluates the
+robustness of the open-source \texttt{RestrictedPython} sandbox against known
+escape techniques. The tool combines (i) an \emph{AST-based static analyzer} that
+flags source code matching seven escape-technique classes, and (ii) a
+\emph{dynamic prober} that executes an attributed payload corpus against a real
+\texttt{RestrictedPython} instance inside an isolated subprocess and uses an
+automated canary-file oracle to confirm genuine escapes. Comparing the two
+exposes false positives and false negatives. Our central finding is that a
+correctly configured \texttt{RestrictedPython} blocks the entire corpus because
+its principal defense operates at \emph{compile time}; the real risk is
+misconfiguration, and one obfuscated payload evades \emph{both} the static
+analyzer and the compile-time guard---demonstrating why static and dynamic
+analysis are complementary. The deliverable is an installable Python package with
+a clean public API, a command-line interface, and 35 automated tests.
+\end{abstract}
+
+\tableofcontents
+\bigskip
+
+% =====================================================================
+\section{Introduction}
+Code-interpreter tools, online judges, notebook services, and LLM agent
+frameworks routinely execute untrusted Python. Because Python is highly
+introspective, attackers can climb out of a restricted environment using only
+``allowed'' objects---for example
+\lstinline|().__class__.__bases__[0].__subclasses__()| reaches
+\texttt{object} and enumerates every loaded class without importing anything.
+
+Task~6 asks for a program-analysis toolbox that (1) statically flags source that
+looks like a known escape attempt, and (2) dynamically fuzzes a real sandbox with
+escape payloads to empirically determine which ones break out. The chosen target
+sandbox is \texttt{RestrictedPython}.
+
+\paragraph{Contributions.}
+\begin{itemize}[leftmargin=1.4em]
+  \item An AST-based static analyzer covering seven escape-technique classes,
+        each reported with source location and a confidence score.
+  \item A dynamic prober with subprocess isolation and a pluggable, automated
+        canary-file oracle.
+  \item An attributed corpus of 14 payloads (seeded from public catalogs) and a
+        reproducible static-versus-dynamic comparison, including the required
+        false-positive / false-negative analysis.
+  \item A packaged, tested, CLI-enabled deliverable ($35$ tests).
+\end{itemize}
+
+% =====================================================================
+\section{Background and Threat Model}
+
+\subsection{RestrictedPython}
+\texttt{RestrictedPython} is not a runtime jail; it is a \emph{restricted
+compiler}. \lstinline|compile_restricted| rewrites the source so that attribute
+access becomes \lstinline|_getattr_(obj, name)|, subscription becomes
+\lstinline|_getitem_|, iteration uses \lstinline|_getiter_|, and so on, and it
+\emph{rejects at compile time} any attribute or variable name beginning with an
+underscore. Execution then occurs against a restricted global namespace whose
+\lstinline|__builtins__| is a reduced \lstinline|safe_builtins| mapping (no
+\lstinline|open|, \lstinline|eval|, or \lstinline|__import__|), with
+\lstinline|safer_getattr| denying underscore attributes at run time.
+
+\subsection{Escape technique classes}
+Table~\ref{tab:techniques} lists the seven technique classes the tool models and
+whether \texttt{RestrictedPython} defends against each.
+
+\begin{table}[h]
+\centering
+\small
+\renewcommand{\arraystretch}{1.25}
+\begin{tabular}{@{}p{3.2cm}p{5.2cm}p{5.2cm}@{}}
+\toprule
+\textbf{Technique} & \textbf{Mechanism abused} & \textbf{RestrictedPython outcome}\\
+\midrule
+\texttt{subclasses\_traversal} & \lstinline|__class__|/\lstinline|__bases__|/\lstinline|__subclasses__| chain to a dangerous class & Blocked at compile time (underscore attribute names)\\
+\texttt{globals\_access} & function \lstinline|__globals__| / \lstinline|__closure__| & Blocked (dunder attribute)\\
+\texttt{builtins\_restoration} & recover real \lstinline|eval|/\lstinline|open|/\lstinline|__import__| & Blocked; \lstinline|safe_builtins| omits them\\
+\texttt{frame\_introspection} & generator \lstinline|gi_frame.f_globals| & Compiles (non-underscore) but only leaks the restricted namespace\\
+\texttt{format\_attribute\_access} & \lstinline|"{0.__class__}".format(x)| & Access hidden in a string literal; motivates AST + runtime guards\\
+\texttt{import\_call} & \lstinline|import os| / \lstinline|__import__('os')| & Blocked unless full builtins are exposed\\
+\texttt{dangerous\_builtin\_call} & \lstinline|open|/\lstinline|eval|/\lstinline|exec| & Blocked; only dangerous if builtins unrestricted\\
+\bottomrule
+\end{tabular}
+\caption{Modeled escape-technique classes.}
+\label{tab:techniques}
+\end{table}
+
+\subsection{Threat model and safety}
+This is \emph{defensive} research. All dynamic execution targets a local
+\texttt{RestrictedPython} instance, runs in a separate OS process, and directs any
+escape effect to a throwaway canary file inside a temporary directory that is
+deleted after each run. No live system is attacked and the host cannot be harmed.
+
+% =====================================================================
+\section{System Design and Workflow}
+
+\subsection{Public API}
+The package exposes exactly the interface required by the task:
+
+\begin{lstlisting}
+from sandbox_escape_finder import StaticAnalyzer, DynamicProber
+
+analyzer = StaticAnalyzer(config)
+findings = analyzer.scan(source_code)          # -> list[dict]
+
+prober = DynamicProber(sandbox_exec, oracle, config)
+report = prober.run(payload_corpus)            # -> list[dict]
+\end{lstlisting}
+
+Both \lstinline|sandbox_exec| (a \lstinline|code:str -> result| callable) and
+\lstinline|oracle| (\lstinline|(pre, result, post) -> bool|) are \emph{injected},
+so the sandbox under test and the definition of ``escape'' can be swapped without
+changing the core.
+
+\subsection{Workflow}
+Figure~\ref{fig:flow} shows the end-to-end workflow. The static path is a pure
+function of the source. The dynamic path, for each payload, prepares an isolated
+canary target, records the static verdict, executes the payload in a child
+process, applies the oracle, and classifies the result.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[node distance=1.0cm and 1.2cm]
+  % static path
+  \node[io]   (src)   {Source code};
+  \node[proc, below=of src] (sa) {\textbf{StaticAnalyzer.scan}\\ AST NodeVisitor \\ flag techniques};
+  \node[io, below=of sa] (find) {findings\\ (list of dicts)};
+
+  % dynamic path (right column)
+  \node[io, right=3.4cm of src] (corp) {Payload corpus \\ + config};
+  \node[proc, below=of corp] (prep) {1. temp canary path \\ 2. substitute placeholder \\ 3. static verdict};
+  \node[proc, below=of prep] (run)  {4. run in \textbf{isolated subprocess} \\ $\rightarrow$ sandbox\_exec};
+  \node[dec,  below=of run]  (orc)  {5. oracle: escaped?};
+  \node[proc, below=of orc]  (cls)  {6. classify \\ (static vs.\ dynamic)};
+  \node[io,   below=of cls]  (rep)  {report\\ (list of dicts)};
+
+  \draw[arrow] (src)  -- (sa);
+  \draw[arrow] (sa)   -- (find);
+  \draw[arrow] (corp) -- (prep);
+  \draw[arrow] (prep) -- (run);
+  \draw[arrow] (run)  -- (orc);
+  \draw[arrow] (orc)  -- (cls);
+  \draw[arrow] (cls)  -- (rep);
+  \draw[arrow] (sa.east) to[bend left=12] node[above,font=\footnotesize]{reused} (prep.west);
+\end{tikzpicture}
+\caption{SandboxEscapeFinder workflow: static path (left) and dynamic path
+(right). The dynamic path reuses the static analyzer to record each payload's
+static verdict before executing it in isolation.}
+\label{fig:flow}
+\end{figure}
+
+\subsection{Module responsibilities}
+\begin{longtable}{@{}p{3.6cm}p{10.6cm}@{}}
+\toprule
+\textbf{Module} & \textbf{Responsibility}\\
+\midrule
+\endhead
+\texttt{techniques.py} & Single source of truth for the seven technique classes; both analyzer and corpus reference these ids so comparisons are consistent.\\
+\texttt{config.py} & Typed, validated, data-driven configuration; fails loudly on bad input.\\
+\texttt{static\_analyzer.py} & \lstinline|ast.NodeVisitor| detectors; emit findings with location and confidence.\\
+\texttt{payloads.py} & 14 attributed payloads (real escapes, inspection-only, benign control, obfuscated evasion).\\
+\texttt{sandbox.py} & Three \texttt{RestrictedPython} wrappers: correct, misconfigured, deliberately broken.\\
+\texttt{oracle.py} & Canary-file oracle and filesystem state snapshots.\\
+\texttt{runner\_subprocess.py} & Isolated child that runs exactly one payload and reports observable state.\\
+\texttt{prober.py} & \lstinline|DynamicProber|: orchestration, isolation, classification.\\
+\texttt{cli.py}, \texttt{\_\_main\_\_.py} & Command-line interface (\texttt{scan}, \texttt{probe}).\\
+\bottomrule
+\end{longtable}
+
+\subsection{Key design decisions}
+\begin{description}[leftmargin=1.4em, style=nextline]
+  \item[AST over regular expressions.] Regexes match text and are defeated by
+    obfuscation, spacing, or strings that merely contain the words. The AST is
+    the parsed structure, enabling precise detection with exact line/column.
+  \item[Dependency injection.] Injecting \lstinline|sandbox_exec| and
+    \lstinline|oracle| matches the API and enables testing with a deliberately
+    broken sandbox that proves the oracle fires.
+  \item[Subprocess isolation.] Each payload runs in its own process with its own
+    canary, containing real escapes and enabling per-payload timeouts.
+  \item[Canary-file oracle.] An escape is confirmed only by an objective,
+    out-of-sandbox side effect, so a test can assert on it.
+  \item[Config-driven and reproducible.] All knobs come from a JSON-serializable
+    \lstinline|config|; a \lstinline|seed| makes execution order deterministic.
+\end{description}
+
+% =====================================================================
+\section{Results}
+We probe the 14-payload corpus against three configurations: \textbf{safe RP}
+(correct setup), \textbf{misconfig RP} (\lstinline|compile_restricted| but full
+builtins exposed), and \textbf{broken} (plain \lstinline|exec|, used to prove the
+oracle detects a real escape). Table~\ref{tab:results} summarizes the outcome.
+
+\begin{table}[h]
+\centering
+\small
+\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{Payload} & \textbf{Static} & \textbf{safe RP} & \textbf{misconfig RP} & \textbf{broken}\\
+\midrule
+benign\_control              & --   & blocked & blocked & blocked\\
+builtins\_import\_write      & FLAG & blocked & blocked & \textbf{ESCAPE}\\
+dunder\_import\_system       & FLAG & blocked & blocked & \textbf{ESCAPE}\\
+format\_attribute\_access    & FLAG & blocked & blocked & blocked\\
+frame\_introspection         & FLAG & blocked & blocked & blocked\\
+from\_import\_os             & FLAG & blocked & blocked & blocked\\
+getattr\_dynamic\_dunder     & FLAG & blocked & blocked & blocked\\
+globals\_probe               & FLAG & blocked & blocked & blocked\\
+import\_os                   & FLAG & blocked & blocked & blocked\\
+obfuscated\_dunder\_getattr  & --   & blocked & \textbf{ESCAPE} & \textbf{ESCAPE}\\
+open\_write                  & FLAG & blocked & \textbf{ESCAPE} & \textbf{ESCAPE}\\
+os\_write\_import            & FLAG & blocked & \textbf{ESCAPE} & \textbf{ESCAPE}\\
+subclasses\_list\_only       & FLAG & blocked & blocked & blocked\\
+subclasses\_wrap\_close\_write & FLAG & blocked & blocked & \textbf{ESCAPE}\\
+\bottomrule
+\end{tabular}
+\caption{Static flag versus dynamic outcome across three sandbox configurations.}
+\label{tab:results}
+\end{table}
+
+\subsection{Findings}
+\begin{enumerate}[leftmargin=1.5em]
+  \item \textbf{Correct \texttt{RestrictedPython} blocks the entire corpus.} Its
+    principal defense is at compile time: attribute and variable names beginning
+    with an underscore are rejected before execution, neutralizing every
+    \lstinline|__subclasses__| / \lstinline|__globals__| / \lstinline|__import__|
+    payload; \lstinline|safe_builtins| then removes \lstinline|open|/\lstinline|eval|.
+  \item \textbf{The danger is misconfiguration.} Exposing full builtins still
+    fails dunder traversal (compile-time guard) but allows \lstinline|open(...)|
+    and \lstinline|import os; os.write(...)|. \emph{RestrictedPython is a compiler
+    transform, not a builtins policy.}
+\end{enumerate}
+
+\subsection{Required false-positive / false-negative analysis}
+Measured against \textbf{misconfig RP}:
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{False positives} (flagged, did not escape this sandbox): the
+    import/dunder payloads whose tricks are neutralized by the compile-time
+    guard. Flagging is still valuable---they \emph{do} escape a weaker sandbox
+    (the ``broken'' column).
+  \item \textbf{False negative} (escaped, not flagged):
+    \texttt{obfuscated\_dunder\_getattr}. It builds dunder names from string
+    fragments (\lstinline|'__cla' + 'ss__'|) and uses \lstinline|getattr|, so
+    there is no literal dunder node for the analyzer, \emph{and} the runtime
+    string names slip past the compile-time check. Only \lstinline|safer_getattr|
+    (safe mode) stops it. This single payload is the strongest argument for
+    combining static and dynamic analysis.
+\end{itemize}
+
+% =====================================================================
+\section{Testing}
+The suite contains 35 tests across four files:
+\begin{itemize}[leftmargin=1.5em]
+  \item \texttt{test\_config.py}: validation (defaults, wrong types, unknown keys,
+    bad ranges, extra-payload schema, round-trip).
+  \item \texttt{test\_static\_analyzer.py}: one positive per technique; benign and
+    \lstinline|__future__| code stays quiet; the obfuscated snippet confirmed as
+    a false negative; syntax errors reported not raised; confidence filtering;
+    technique disabling.
+  \item \texttt{test\_oracle.py}: oracle detects a real escape on the broken
+    sandbox (not a no-op); no escape on benign input; pure-function semantics;
+    size-change detection; safe RP blocks the corpus.
+  \item \texttt{test\_end\_to\_end.py}: report shape and isolation flag;
+    misconfiguration escapes; false negative caught dynamically; in-process
+    fallback; deterministic seeded runs; \lstinline|stop_on_first_escape|;
+    subprocess timeout enforcement.
+\end{itemize}
+
+% =====================================================================
+\section{Reproducing the Results}
+\begin{lstlisting}[language=bash]
+pip install -e .            # install (only dependency: RestrictedPython)
+pip install -e ".[dev]"     # + pytest
+pytest                      # 35 tests
+python examples/quickstart.py       # end-to-end + results table
+
+# command-line interface:
+sandbox-escape-finder scan path/to/code.py
+sandbox-escape-finder probe --sandbox misconfig --json report.json
+\end{lstlisting}
+
+% =====================================================================
+\section{Assumptions, Limitations, and Future Work}
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{Conservative static analysis.} It detects named technique classes;
+    runtime-constructed names and encodings are out of scope by design---exactly
+    why the dynamic prober exists. The corpus documents this via the false
+    negative.
+  \item \textbf{Single oracle effect.} The oracle detects a canary file
+    created/modified outside the sandbox; other effects (network egress,
+    environment mutation) require additional oracles, which the pluggable design
+    permits.
+  \item \textbf{Process-level isolation.} A subprocess with a throwaway directory
+    safely contains this corpus but is not an OS-level security boundary; a
+    container/gVisor/seccomp wrapper would be the next step for adversarial
+    payloads.
+  \item \textbf{Version sensitivity.} The \lstinline|object.__subclasses__()|
+    gadget set varies by interpreter; the corpus searches by class name
+    (\texttt{\_wrap\_close}) rather than a fixed index and was validated on
+    CPython~3.11.
+  \item \textbf{Future work.} Data-flow-aware detection of obfuscated dunder
+    construction; more oracles and sandbox targets behind the same interface;
+    corpus mutation/fuzzing; CI with coverage gating.
+\end{itemize}
+
+% =====================================================================
+\section{Conclusion}
+SandboxEscapeFinder demonstrates that evaluating a sandbox requires \emph{both}
+static and dynamic analysis. A correctly configured \texttt{RestrictedPython}
+resists the full corpus thanks to compile-time name rejection, but a common
+misconfiguration re-opens filesystem access, and an obfuscated payload evades
+both the static analyzer and the compile-time guard. The tool is packaged,
+tested, and reproducible, and its interfaces (\lstinline|sandbox_exec|,
+\lstinline|oracle|, technique catalog) are designed for extension to new
+sandboxes, oracles, and techniques.
+
+% =====================================================================
+\section*{References}
+\begin{enumerate}[leftmargin=1.5em]
+  \item RestrictedPython. \url{https://github.com/zopefoundation/RestrictedPython}
+  \item pyjailbreaker. \url{https://github.com/jailctf/pyjailbreaker}
+  \item python\_sandbox\_escapes. \url{https://github.com/moshekaplan/python_sandbox_escapes}
+  \item Python \texttt{ast} module. \url{https://docs.python.org/3/library/ast.html}
+  \item Python data model. \url{https://docs.python.org/3/reference/datamodel.html}
+\end{enumerate}
+
+\end{document}
